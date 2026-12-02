@@ -149,7 +149,7 @@ function buildPruning(size, neigh, start = 0) {
 
 // ---- tables ----
 let twistMove, flipMove, sliceMove, cornerMove, edgeMove, slicePermMove, urfMove, urtoulMove, ubtodfMove;
-let twistSlice, flipSlice, cornerSlice, edgeSlice, flipTwist, sliceURF, cornerDistAll, sliceURtoUL, sliceUBtoDF, edge6Dist;
+let twistSlice, flipSlice, cornerSlice, edgeSlice, flipTwist, sliceURF, cornerDistAll, sliceURtoUL, sliceUBtoDF;
 let cornerSliceMin, cornerSliceK = 3;
 let edge6Phase2, urfPhase2;
 const moveEp = [];
@@ -263,16 +263,9 @@ function initTables() {
     for (let m = 0; m < 18; m++) out[m] = ubtodfMove[u * 18 + m] * 495 + sliceMove[slice * 18 + m];
     return 18;
   }, 114 * 495);
-  // Joint distance for edges 0..5 (URtoUL x UBtoDF coordinates evolve independently).
-  edge6Dist = buildPruning(1320 * 1320, (s, out) => {
-    const u1 = (s / 1320) | 0, u2 = s % 1320;
-    for (let m = 0; m < 18; m++) out[m] = urtoulMove[u1 * 18 + m] * 1320 + ubtodfMove[u2 * 18 + m];
-    return 18;
-  }, 114);
   // Phase-2-metric distance for edges 0..5 (BFS over phase-2 moves on (URtoUL, UBtoDF)),
   // then relaxed over all moves into a 1-Lipschitz bound: any G1 endpoint rem moves away has
   // phase-2 length >= edge6Phase2[u1,u2] - rem, so remaining total >= edge6Phase2[u1,u2].
-  // Dominates edge6Dist (phase-2 metric >= all-move metric on the reachable set).
   edge6Phase2 = new Uint8Array(1320 * 1320).fill(255);
   {
     const start = 114;
@@ -397,11 +390,9 @@ function mitmLookup(cp, ep, sp) {
 
 // ---- search ----
 const path = new Int8Array(64);
-const epStack = [];
-for (let i = 0; i < 32; i++) epStack.push(new Array(12));
 let best = null, bestLen = 32, aborted = false;
 let nodes = 0, nodeCap = Infinity, globalNodes = 0;
-const NODE_BUDGET = 6500000; // search nodes per direction per cube
+const NODE_BUDGET = 6000000; // search nodes per direction per cube
 const GLOBAL_CAP = 135000000; // search nodes across the whole set
 
 // Phase-2 search: single DFS at limit = cap (no IDA* re-iteration). Children are ordered by
@@ -473,20 +464,8 @@ const totalLB = (twist, flip, slice, cp, urf, u1, u2) => Math.max(
   edge6Phase2[u1 * 1320 + u2],
   urfPhase2[urf],
 );
-const ordIdx = [], ordScore = [], chTwist = [], chFlip = [], chSlice = [], chCp = [], chUrf = [], chU1 = [], chU2 = [];
-for (let i = 0; i < 32; i++) {
-  ordIdx.push(new Int8Array(18));
-  ordScore.push(new Int16Array(18));
-  chTwist.push(new Int32Array(18));
-  chFlip.push(new Int32Array(18));
-  chSlice.push(new Int32Array(18));
-  chCp.push(new Int32Array(18));
-  chUrf.push(new Int32Array(18));
-  chU1.push(new Int32Array(18));
-  chU2.push(new Int32Array(18));
-}
 // G1 endpoints already attempted, by coordinate key -> largest phase-2 cap attempted (and failed).
-const endpointMemo = new Map();
+let endpointMemo = new Map();
 function recordSolution(total) {
   // Merge adjacent same-face moves (can occur at the meet-in-the-middle seam).
   const merged = [];
@@ -503,33 +482,6 @@ function recordSolution(total) {
     bestLen = merged.length;
     best = merged;
   }
-}
-// Ordered children of a phase-1 node: fills the per-depth scratch arrays, returns move count.
-function orderedChildren(depth, twist, flip, slice, cp, urf, u1, u2, last) {
-  const next = NEXT1[last];
-  const n = next.length;
-  const idx = ordIdx[depth], score = ordScore[depth];
-  const cT = chTwist[depth], cF = chFlip[depth], cS = chSlice[depth], cC = chCp[depth], cU = chUrf[depth], c1 = chU1[depth], c2 = chU2[depth];
-  for (let k = 0; k < n; k++) {
-    const m = next[k];
-    cT[k] = twistMove[twist * 18 + m];
-    cF[k] = flipMove[flip * 18 + m];
-    cS[k] = sliceMove[slice * 18 + m];
-    cC[k] = cornerMove[cp * 18 + m];
-    cU[k] = urfMove[urf * 18 + m];
-    c1[k] = urtoulMove[u1 * 18 + m];
-    c2[k] = ubtodfMove[u2 * 18 + m];
-    const cd1 = Math.max(twistSlice[cT[k] * 495 + cS[k]], flipSlice[cF[k] * 495 + cS[k]], flipTwist[cT[k] * 2048 + cF[k]]);
-    score[k] = cd1 > rem - 1 ? 999 : totalLB(cT[k], cF[k], cS[k], cC[k], cU[k], c1[k], c2[k]);
-    idx[k] = k;
-  }
-  for (let i = 1; i < n; i++) {
-    const v = idx[i], sv = score[v];
-    let j = i - 1;
-    while (j >= 0 && score[idx[j]] > sv) { idx[j + 1] = idx[j]; j--; }
-    idx[j + 1] = v;
-  }
-  return n;
 }
 // Phase-1 enumeration by length L1 (dist1 <= remaining forces progress to G1), pruned by
 // depth + totalLB >= bestLen and the cornerSliceMin rem-bound, children ordered by totalLB.
@@ -551,7 +503,7 @@ function makeLevel(L1v, twist0, flip0, slice0, cp0, urf0, u10, u20, ep0) {
   return lv;
 }
 // Runs one level until its slice (absolute node limit sliceEnd) is spent or it completes.
-function runLevel(lv, sliceEnd) {
+function runLevel(lv, sliceEnd, seed) {
   const L1v = lv.L1;
   while (lv.sp > 0) {
     const d = lv.sp - 1;
@@ -600,19 +552,28 @@ function runLevel(lv, sliceEnd) {
       const n = next.length;
       const b = d * 18;
       const cT = lv.cTwist, cF = lv.cFlip, cS = lv.cSlice, cC = lv.cCp, cU = lv.cUrf, c1 = lv.cU1, c2 = lv.cU2, idx = lv.cOrd, score = lv.cScore;
+      const t18 = twist * 18, f18 = flip * 18, s18 = slice * 18, cp18 = cp * 18, u18 = urf * 18, u118 = u1 * 18, u218 = u2 * 18;
+      const cornerRem = (cornerSliceK - 1) * (rem - 1);
       for (let k = 0; k < n; k++) {
         const m = next[k];
-        cT[b + k] = twistMove[twist * 18 + m];
-        cF[b + k] = flipMove[flip * 18 + m];
-        cS[b + k] = sliceMove[slice * 18 + m];
-        cC[b + k] = cornerMove[cp * 18 + m];
-        cU[b + k] = urfMove[urf * 18 + m];
-        c1[b + k] = urtoulMove[u1 * 18 + m];
-        c2[b + k] = ubtodfMove[u2 * 18 + m];
-        const cd1 = Math.max(twistSlice[cT[b + k] * 495 + cS[b + k]], flipSlice[cF[b + k] * 495 + cS[b + k]], flipTwist[cT[b + k] * 2048 + cF[b + k]]);
-        score[b + k] = cd1 > rem - 1 ? 999 : Math.max(
-          totalLB(cT[b + k], cF[b + k], cS[b + k], cC[b + k], cU[b + k], c1[b + k], c2[b + k]),
-          cornerSliceMin[cC[b + k]] - (cornerSliceK - 1) * (rem - 1));
+        const ct = twistMove[t18 + m], cf = flipMove[f18 + m], cs = sliceMove[s18 + m];
+        const cc = cornerMove[cp18 + m], cu = urfMove[u18 + m], c1v = urtoulMove[u118 + m], c2v = ubtodfMove[u218 + m];
+        cT[b + k] = ct; cF[b + k] = cf; cS[b + k] = cs; cC[b + k] = cc; cU[b + k] = cu; c1[b + k] = c1v; c2[b + k] = c2v;
+        const cd1 = Math.max(twistSlice[ct * 495 + cs], flipSlice[cf * 495 + cs], flipTwist[ct * 2048 + cf]);
+        let sc = cd1 > rem - 1 ? 999 : Math.max(
+          cd1,
+          sliceURF[cu * 495 + cs],
+          cornerDistAll[cc],
+          sliceURtoUL[c1v * 495 + cs],
+          sliceUBtoDF[c2v * 495 + cs],
+          edge6Phase2[c1v * 1320 + c2v],
+          urfPhase2[cu],
+          cornerSliceMin[cc] - cornerRem);
+        if (seed > 0 && sc < 999) {
+          const hsh = (Math.imul(ct, 73856093) ^ Math.imul(cf, 19349663) ^ Math.imul(cs, 83492791) ^ Math.imul(cc, 2971215073) ^ Math.imul(seed, 2654435761)) >>> 0;
+          sc = sc * 4 + (hsh % 3);
+        }
+        score[b + k] = sc;
         idx[b + k] = k;
       }
       for (let i = 1; i < n; i++) {
@@ -644,24 +605,35 @@ function runLevel(lv, sliceEnd) {
   }
   lv.done = true;
 }
-function solveDirection(st, budget) {
+function makeDirState(st) {
   const twist0 = twistGet(st.co), flip0 = flipGet(st.eo), slice0 = sliceGet(st.ep), cp0 = permRank(st.cp, 8), urf0 = urfGet(st), u10 = edge3Get(st.ep, 0), u20 = edge3Get(st.ep, 3);
-  for (let i = 0; i < 12; i++) epStack[0][i] = st.ep[i];
   const d1min = Math.max(twistSlice[twist0 * 495 + slice0], flipSlice[flip0 * 495 + slice0], flipTwist[twist0 * 2048 + flip0]);
-  best = null;
-  bestLen = 32;
-  nodes = 0;
-  nodeCap = Math.min(budget, GLOBAL_CAP - globalNodes);
+  const lbRoot = totalLB(twist0, flip0, slice0, cp0, urf0, u10, u20);
+  return { st, twist0, flip0, slice0, cp0, urf0, u10, u20, d1min, best: null, bestLen: 32, memo: new Map(), nodesUsed: 0, proven: false, lbRoot, weight: 0, slice2: 0 };
+}
+// Runs one ordering pass over a direction for at most `slice` additional search nodes.
+// Fresh levels per pass: a different child ordering explores a different slice of the tree
+// first, while the endpoint memo and incumbent persist across passes.
+function runDir(ds, slice) {
+  best = ds.best;
+  bestLen = ds.bestLen;
+  endpointMemo = ds.memo;
+  nodes = ds.nodesUsed;
+  nodeCap = nodes + slice;
   aborted = false;
-  endpointMemo.clear();
-  const levels = [];
-  for (let L = d1min; L <= 15; L++) levels.push(makeLevel(L, twist0, flip0, slice0, cp0, urf0, u10, u20, st.ep));
-  for (const lv of levels) {
-    if (lv.L1 >= bestLen || aborted) break;
-    runLevel(lv, nodeCap);
+  let allDone = true;
+  for (let L = ds.d1min; L <= 15; L++) {
+    if (L >= bestLen) break;
+    const lv = makeLevel(L, ds.twist0, ds.flip0, ds.slice0, ds.cp0, ds.urf0, ds.u10, ds.u20, ds.st.ep);
+    runLevel(lv, nodeCap, 0);
+    if (!lv.done) allDone = false;
+    if (aborted) break;
   }
-  globalNodes += nodes;
-  return { sol: best ?? [], proven: !aborted };
+  ds.best = best;
+  ds.bestLen = bestLen;
+  ds.nodesUsed = nodes;
+  if (allDone && !aborted) ds.proven = true;
+  return ds;
 }
 function invertState(st) {
   const cp = new Array(8), co = new Array(8), ep = new Array(12), eo = new Array(12);
@@ -671,23 +643,31 @@ function invertState(st) {
   for (let i = 0; i < 12; i++) eo[i] = st.eo[ep[i]];
   return { cp, co, ep, eo };
 }
-function solveCube(st) {
-  const r1 = solveDirection(st, NODE_BUDGET);
-  if (r1.proven) return r1.sol;
-  // The inverse cube often admits a shorter phase split; solve it too and invert its solution.
-  const r2 = solveDirection(invertState(st), NODE_BUDGET);
-  const sol2 = r2.sol.slice().reverse().map((m) => ((m / 3) | 0) * 3 + (2 - (m % 3)));
-  return sol2.length < r1.sol.length ? sol2 : r1.sol;
-}
-
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const FACES = 'URFDLB';
 const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 initTables();
+const jobs = [];
 for (const id of readdirSync(I).sort()) {
   const st = parseCube(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
-  const sol = solveCube(st);
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), sol.map(moveName).join(' ') + '\n');
+  // The inverse cube often admits a shorter phase split; search both directions.
+  jobs.push({ id, fwd: makeDirState(st), inv: makeDirState(invertState(st)) });
+}
+// Sequential per-cube search: forward direction, then the inverse cube (skipped when the
+// forward result already reached its root lower bound, i.e. is provably optimal).
+let used = 0;
+for (const j of jobs) {
+  runDir(j.fwd, Math.min(NODE_BUDGET, GLOBAL_CAP - used));
+  used += j.fwd.nodesUsed;
+  if (j.fwd.bestLen > j.fwd.lbRoot) {
+    runDir(j.inv, Math.min(NODE_BUDGET, GLOBAL_CAP - used));
+    used += j.inv.nodesUsed;
+  }
+}
+for (const j of jobs) {
+  const invSol = (j.inv.best ?? []).slice().reverse().map((m) => ((m / 3) | 0) * 3 + (2 - (m % 3)));
+  const sol = invSol.length && invSol.length < (j.fwd.best ?? []).length ? invSol : (j.fwd.best ?? []);
+  mkdirSync(join(O, j.id), { recursive: true });
+  writeFileSync(join(O, j.id, 'solution.txt'), sol.map(moveName).join(' ') + '\n');
 }
